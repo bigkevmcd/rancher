@@ -8,7 +8,9 @@ import (
 
 	v3 "github.com/rancher/rancher/pkg/apis/management.cattle.io/v3"
 	exttokenstore "github.com/rancher/rancher/pkg/ext/stores/tokens"
+	"github.com/rancher/rancher/pkg/features"
 	wrangmgmtv3 "github.com/rancher/rancher/pkg/generated/controllers/management.cattle.io/v3"
+	"github.com/rancher/rancher/pkg/oidc/provider/ciba"
 	oidcerror "github.com/rancher/rancher/pkg/oidc/provider/error"
 	"github.com/rancher/rancher/pkg/oidc/provider/session"
 	"github.com/rancher/rancher/pkg/oidc/randomstring"
@@ -36,6 +38,7 @@ type Provider struct {
 	authHandler     *authorizeHandler
 	tokenHandler    *tokenHandler
 	userInfoHandler *userInfoHandler
+	cibaHandler     *cibaHandler
 }
 
 // OIDCClientIDIndexFunc indexes the .status.clientID field from OIDCClient
@@ -73,11 +76,28 @@ func NewProvider(ctx context.Context, extTokenStore *exttokenstore.SystemStore, 
 		return Provider{}, err
 	}
 
+	if err := ensureNamespaceWithRetry(ctx, namespaceClient, ciba.Namespace); err != nil {
+		return Provider{}, err
+	}
+
+	tokenHandler := newTokenHandler(extTokenStore, tokenCache, userLister, userAttributeLister, sessionStorage, jwks, oidcClientCache, oidcClientController, secretCache, tokenClient)
+
+	authHandler := newAuthorizeHandler(extTokenStore, userLister, sessionStorage, &randomstring.Generator{}, oidcClientCache)
+
+	cibaStore := ciba.NewStore(secretClient, secretCache)
+	go cibaStore.Cleanup(ctx, cibaCleanupInterval, cibaEnabled)
+	cibaHandler := newCIBAHandler(cibaStore, tokenHandler, newUserResolver(userLister), oidcClientCache, extTokenStore,
+		// Approving takes a login token, which is what the authorize endpoint accepts too.
+		authHandler.getAndVerifyRancherTokenFromRequest)
+	tokenHandler.ciba = cibaHandler
+	cibaHandler.signIDToken = tokenHandler.signIDTokenClaims
+
 	return Provider{
 		jwksHandler:     jwks,
-		authHandler:     newAuthorizeHandler(extTokenStore, userLister, sessionStorage, &randomstring.Generator{}, oidcClientCache),
-		tokenHandler:    newTokenHandler(extTokenStore, tokenCache, userLister, userAttributeLister, sessionStorage, jwks, oidcClientCache, oidcClientController, secretCache, tokenClient),
+		authHandler:     authHandler,
+		tokenHandler:    tokenHandler,
 		userInfoHandler: newUserInfoHandler(userLister, userAttributeLister, jwks, extTokenStore),
+		cibaHandler:     cibaHandler,
 	}, nil
 }
 
@@ -133,4 +153,28 @@ func (p *Provider) RegisterOIDCProviderHandles(mux *http.ServeMux) {
 	mux.HandleFunc("/oidc/authorize", p.middleware(p.authHandler.authEndpoint))
 	mux.HandleFunc("/oidc/token", p.middleware(p.tokenHandler.tokenEndpoint))
 	mux.HandleFunc("/oidc/userinfo", p.middleware(p.userInfoHandler.userInfoEndpoint))
+	if p.cibaHandler != nil {
+		// The routes are always registered and answer 404 while the feature is off, so that the
+		// feature can be toggled without a restart.
+		mux.HandleFunc("POST /oidc/bc-authorize", p.middleware(whenCIBAEnabled(p.cibaHandler.authorizeEndpoint)))
+		mux.HandleFunc("GET /oidc/ciba/requests", p.middleware(whenCIBAEnabled(p.cibaHandler.listEndpoint)))
+		mux.HandleFunc("POST /oidc/ciba/requests/{id}", p.middleware(whenCIBAEnabled(p.cibaHandler.decideEndpoint)))
+	}
+}
+
+// cibaEnabled returns whether backchannel authentication is on. It lives on the OIDC provider, so it
+// needs that feature too.
+func cibaEnabled() bool {
+	return features.OIDCProvider.Enabled() && features.CIBAAuthorization.Enabled()
+}
+
+// whenCIBAEnabled serves next only while the ciba-authorization feature is enabled.
+func whenCIBAEnabled(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !cibaEnabled() {
+			http.NotFound(w, r)
+			return
+		}
+		next(w, r)
+	}
 }
