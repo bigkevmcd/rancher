@@ -19,7 +19,6 @@ import (
 	ext "github.com/rancher/rancher/pkg/apis/ext.cattle.io/v1"
 	v3 "github.com/rancher/rancher/pkg/apis/management.cattle.io/v3"
 	"github.com/rancher/rancher/pkg/auth/accessor"
-	exttokenstore "github.com/rancher/rancher/pkg/ext/stores/tokens"
 	"github.com/rancher/rancher/pkg/features"
 	"github.com/rancher/rancher/pkg/oidc/provider/ciba"
 	"github.com/rancher/rancher/pkg/oidc/provider/ciba/cibatest"
@@ -1293,30 +1292,4 @@ func TestBackchannelUsesTheUserResolver(t *testing.T) {
 		assert.Equal(t, http.StatusInternalServerError, w.Code)
 		assert.Contains(t, w.Body.String(), "server_error")
 	})
-}
-
-type fakeTokenCreator struct {
-	requests []exttokenstore.AgentTokenRequest
-	err      error
-}
-
-func (c *fakeTokenCreator) CreateAgentToken(req exttokenstore.AgentTokenRequest) (*ext.Token, error) {
-	c.requests = append(c.requests, req)
-	if c.err != nil {
-		return nil, c.err
-	}
-	return &ext.Token{
-		ObjectMeta: metav1.ObjectMeta{Name: "token-abc"},
-		Spec:       ext.TokenSpec{TTL: req.TTL},
-		Status:     ext.TokenStatus{BearerToken: "ext/token-abc:secret"},
-	}, nil
-}
-
-func errorCode(t *testing.T, w *httptest.ResponseRecorder) string {
-	t.Helper()
-	var body struct {
-		Error string `json:"error"`
-	}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
-	return body.Error
 }

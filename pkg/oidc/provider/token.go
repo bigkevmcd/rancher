@@ -56,6 +56,8 @@ type tokenHandler struct {
 	jwks                signingKeyGetter
 	now                 func() time.Time
 
+	// exchange serves the token exchange grant. It is optional, without it the grant is unsupported.
+	exchange *exchangeHandler
 	// ciba serves the backchannel authentication grant. It is optional, without it the grant is unsupported.
 	ciba *cibaHandler
 }
@@ -149,6 +151,12 @@ func (h *tokenHandler) tokenEndpoint(w http.ResponseWriter, r *http.Request) {
 			oidcerror.WriteError(oidcerror.ServerError, "failed to encode refresh token response", http.StatusInternalServerError, w)
 			return
 		}
+	case grantTypeTokenExchange:
+		if h.exchange == nil {
+			oidcerror.WriteError(oidcerror.UnsupportedGrantType, "grant_type not supported", http.StatusBadRequest, w)
+			return
+		}
+		h.exchange.handle(w, r)
 	case grantTypeCIBA:
 		if h.ciba == nil || !cibaEnabled() {
 			oidcerror.WriteError(oidcerror.UnsupportedGrantType, "grant_type not supported", http.StatusBadRequest, w)

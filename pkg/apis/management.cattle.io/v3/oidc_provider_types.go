@@ -122,20 +122,3 @@ type OIDCClientBackchannelScope struct {
 	// +kubebuilder:validation:MinItems=1
 	Rules []AgentRule `json:"rules"`
 }
-
-// AgentRule is a restricted form of an RBAC policy rule, which limits what an agent may do. Resource
-// names and non-resource URLs are not supported.
-type AgentRule struct {
-	// Verbs is the list of allowed verbs, e.g. get, list, watch, create, update, patch, delete.
-	// "*" matches all verbs.
-	// +kubebuilder:validation:MinItems=1
-	Verbs []string `json:"verbs"`
-	// APIGroups is the list of API groups of the allowed resources. The empty string is the core
-	// group. "*" matches all groups.
-	// +kubebuilder:validation:MinItems=1
-	APIGroups []string `json:"apiGroups"`
-	// Resources is the list of allowed resources, optionally with a subresource such as "pods/log".
-	// "*" matches all resources.
-	// +kubebuilder:validation:MinItems=1
-	Resources []string `json:"resources"`
-}

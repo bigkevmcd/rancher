@@ -69,11 +69,6 @@ type clientAuthenticator interface {
 // userTokenVerifier returns the login token of the user making a request.
 type userTokenVerifier func(r *http.Request) (accessor.TokenAccessor, error)
 
-// agentTokenCreator mints agent tokens, see [exttokenstore.SystemStore.CreateAgentToken].
-type agentTokenCreator interface {
-	CreateAgentToken(req exttokenstore.AgentTokenRequest) (*ext.Token, error)
-}
-
 type cibaHandler struct {
 	store   *ciba.Store
 	clients clientAuthenticator

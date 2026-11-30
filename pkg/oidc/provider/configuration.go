@@ -57,7 +57,7 @@ func openIDConfigurationEndpoint(w http.ResponseWriter, r *http.Request) {
 		IDTokenSigningAlgsValuesSupported: []string{"RS256"},
 		CodeChallengeMethodsSupported:     []string{"S256"},
 		ScopesSupported:                   []string{"openid", "profile", "offline_access"},
-		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
+		GrantTypesSupported:               []string{"authorization_code", "refresh_token", grantTypeTokenExchange},
 		TokenEndpointAuthMethodsSupported: []string{"client_secret_basic", "client_secret_post"},
 	}
 	if cibaEnabled() {
