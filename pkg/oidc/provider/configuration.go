@@ -29,8 +29,20 @@ type OpenIDConfiguration struct {
 	CodeChallengeMethodsSupported []string `json:"code_challenge_methods_supported"`
 	// ScopesSupported can be openid, profile, offline_token
 	ScopesSupported []string `json:"scopes_supported"`
-	// GrantTypesSupported only code is supported
+	// GrantTypesSupported the grants the token endpoint serves
 	GrantTypesSupported []string `json:"grant_types_supported"`
+	// TokenEndpointAuthMethodsSupported how clients authenticate at the token endpoint
+	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
+	// BackchannelAuthenticationEndpoint is the endpoint for Client-Initiated Backchannel Authentication (CIBA)
+	BackchannelAuthenticationEndpoint string `json:"backchannel_authentication_endpoint,omitempty"`
+	// BackchannelTokenDeliveryModesSupported only poll is supported
+	BackchannelTokenDeliveryModesSupported []string `json:"backchannel_token_delivery_modes_supported,omitempty"`
+	// BackchannelAuthenticationRequestSigningAlgValuesSupported are the algorithms for signed authentication
+	// requests. Signed requests are not supported, so it is an empty list, which a nil pointer would omit.
+	BackchannelAuthenticationRequestSigningAlgValuesSupported *[]string `json:"backchannel_authentication_request_signing_alg_values_supported,omitempty"`
+	// BackchannelUserCodeParameterSupported says whether the user_code parameter is supported. It is not, and
+	// false is stated, which a plain bool would omit.
+	BackchannelUserCodeParameterSupported *bool `json:"backchannel_user_code_parameter_supported,omitempty"`
 }
 
 func openIDConfigurationEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +58,14 @@ func openIDConfigurationEndpoint(w http.ResponseWriter, r *http.Request) {
 		CodeChallengeMethodsSupported:     []string{"S256"},
 		ScopesSupported:                   []string{"openid", "profile", "offline_access"},
 		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
+		TokenEndpointAuthMethodsSupported: []string{"client_secret_basic", "client_secret_post"},
+	}
+	if cibaEnabled() {
+		config.GrantTypesSupported = append(config.GrantTypesSupported, grantTypeCIBA)
+		config.BackchannelAuthenticationEndpoint = oidcProviderHost() + "/bc-authorize"
+		config.BackchannelTokenDeliveryModesSupported = []string{"poll"}
+		config.BackchannelAuthenticationRequestSigningAlgValuesSupported = &[]string{}
+		config.BackchannelUserCodeParameterSupported = new(bool)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
