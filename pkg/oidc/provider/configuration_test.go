@@ -81,6 +81,28 @@ func TestOpenIDConfigurationEndpointWithoutOIDCClients(t *testing.T) {
 	}, rec.Header())
 }
 
+func TestOpenIDConfigurationBackchannelMetadata(t *testing.T) {
+	require.NoError(t, settings.ServerURL.Set("https://rancher.com"))
+	setCIBAFeatures(t, true, true)
+	rec := httptest.NewRecorder()
+	openIDConfigurationEndpoint(rec, httptest.NewRequest(http.MethodGet, "/oidc/.well-known/openid-configuration", nil))
+
+	// The raw JSON, so that fields which must be present (and those which must not) are checked as sent.
+	var raw map[string]any
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&raw))
+
+	// CIBA Core section 4: both of these are REQUIRED.
+	assert.Equal(t, "https://rancher.com/oidc/bc-authorize", raw["backchannel_authentication_endpoint"])
+	assert.Equal(t, []any{"poll"}, raw["backchannel_token_delivery_modes_supported"])
+	// Sent as false and not left out, which would mean the same.
+	assert.Equal(t, false, raw["backchannel_user_code_parameter_supported"])
+	// No signed authentication requests: the key is there, with no algorithm.
+	assert.Equal(t, []any{}, raw["backchannel_authentication_request_signing_alg_values_supported"])
+	assert.Contains(t, raw["grant_types_supported"], "urn:openid:params:grant-type:ciba")
+	assert.Equal(t, []any{"RS256"}, raw["id_token_signing_alg_values_supported"])
+	assert.Equal(t, []any{"client_secret_basic", "client_secret_post"}, raw["token_endpoint_auth_methods_supported"])
+}
+
 func assertOpenIDConfigurationResponse(t *testing.T, rec *httptest.ResponseRecorder) {
 	t.Helper()
 
@@ -100,4 +122,42 @@ func assertOpenIDConfigurationResponse(t *testing.T, rec *httptest.ResponseRecor
 	assert.Equal(t, []string{"S256"}, response.CodeChallengeMethodsSupported)
 	assert.Equal(t, []string{"openid", "profile", "offline_access"}, response.ScopesSupported)
 	assert.Equal(t, []string{"authorization_code", "refresh_token"}, response.GrantTypesSupported)
+	assert.Empty(t, response.BackchannelAuthenticationEndpoint)
+	assert.Empty(t, response.BackchannelTokenDeliveryModesSupported)
+	assert.Nil(t, response.BackchannelAuthenticationRequestSigningAlgValuesSupported)
+	assert.Nil(t, response.BackchannelUserCodeParameterSupported)
+}
+
+func TestOpenIDConfigurationEndpointWithCIBA(t *testing.T) {
+	require.NoError(t, settings.ServerURL.Set("https://rancher.com"))
+	setCIBAFeatures(t, true, true)
+	rec := httptest.NewRecorder()
+
+	openIDConfigurationEndpoint(rec, httptest.NewRequest(http.MethodGet, "/oidc/.well-known/openid-configuration", nil))
+
+	body := rec.Body.String()
+	var response OpenIDConfiguration
+	require.NoError(t, json.Unmarshal([]byte(body), &response))
+	assert.Equal(t, []string{"authorization_code", "refresh_token", "urn:openid:params:grant-type:ciba"}, response.GrantTypesSupported)
+	assert.Equal(t, "https://rancher.com/oidc/bc-authorize", response.BackchannelAuthenticationEndpoint)
+	assert.Equal(t, []string{"poll"}, response.BackchannelTokenDeliveryModesSupported)
+	// Signed requests aren't supported: the key is there, with no algorithm.
+	require.NotNil(t, response.BackchannelAuthenticationRequestSigningAlgValuesSupported)
+	assert.Empty(t, *response.BackchannelAuthenticationRequestSigningAlgValuesSupported)
+	assert.Contains(t, body, `"backchannel_authentication_request_signing_alg_values_supported":[]`)
+	// User codes aren't supported, and the document says so rather than leaving it out.
+	require.NotNil(t, response.BackchannelUserCodeParameterSupported)
+	assert.False(t, *response.BackchannelUserCodeParameterSupported)
+	assert.Contains(t, body, `"backchannel_user_code_parameter_supported":false`)
+}
+
+// Without CIBA the document has none of the backchannel keys, whatever their value would be.
+func TestOpenIDConfigurationHasNoBackchannelKeysWithoutCIBA(t *testing.T) {
+	require.NoError(t, settings.ServerURL.Set("https://rancher.com"))
+	setCIBAFeatures(t, true, false)
+	rec := httptest.NewRecorder()
+
+	openIDConfigurationEndpoint(rec, httptest.NewRequest(http.MethodGet, "/oidc/.well-known/openid-configuration", nil))
+
+	assert.NotContains(t, rec.Body.String(), "backchannel")
 }
