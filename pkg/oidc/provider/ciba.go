@@ -3,6 +3,7 @@ package provider
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -218,7 +219,8 @@ func (h *cibaHandler) createRequest(r *http.Request, client *v3.OIDCClient) (*au
 	}
 
 	audit.SetUserID(r.Context(), userID)
-	if oidcErr := h.checkCaps(client.Status.ClientID, userID); oidcErr != nil {
+	key := capKey(userID, hint)
+	if oidcErr := h.checkCaps(client.Status.ClientID, key); oidcErr != nil {
 		return nil, oidcErr
 	}
 
@@ -231,6 +233,7 @@ func (h *cibaHandler) createRequest(r *http.Request, client *v3.OIDCClient) (*au
 		ID:              id,
 		ClientID:        client.Status.ClientID,
 		UserID:          userID,
+		CapKey:          key,
 		Scopes:          scopes,
 		AgentName:       agent.Name,
 		Rules:           agent.Rules,
@@ -324,23 +327,34 @@ func validBindingMessage(message string) bool {
 	return true
 }
 
+// capKey is what a request is counted by, against the limits on pending requests: the ID of the user
+// the hint named or, if it named none, a hash of the hint. So a hint which names no user is limited
+// exactly as one which names a user, and a client can't tell them apart by the limits. The hash is
+// valid as a label value, and keeps the hint, which may be anything, out of the labels. The prefix
+// is not one that Rancher gives users ("u-...", "user-..."), and only an admin could name one so.
+func capKey(userID, hint string) string {
+	if userID != "" {
+		return userID
+	}
+	sum := sha256.Sum256([]byte(hint))
+	return "hint-" + hex.EncodeToString(sum[:])[:40]
+}
+
 // checkCaps limits the requests waiting for approval, so that a client can't flood a user with
 // requests, nor the store with them. The counts come from a cache, so they can be a little behind.
-// A request for an unknown user, which has no userID, only counts against the client.
-func (h *cibaHandler) checkCaps(clientID, userID string) *oidcerror.Error {
-	type limit struct {
-		client, user string
-		max          int
-	}
-	limits := []limit{{client: clientID, max: cibaMaxPendingPerClient}}
-	if userID != "" {
-		limits = append(limits,
-			limit{client: clientID, user: userID, max: cibaMaxPendingPerPair},
-			limit{user: userID, max: cibaMaxPendingPerUser})
+// The key is a user's ID, or stands for a hint which named no user: the same limits apply to both.
+func (h *cibaHandler) checkCaps(clientID, key string) *oidcerror.Error {
+	limits := []struct {
+		client, key string
+		max         int
+	}{
+		{client: clientID, max: cibaMaxPendingPerClient},
+		{client: clientID, key: key, max: cibaMaxPendingPerPair},
+		{key: key, max: cibaMaxPendingPerUser},
 	}
 
 	for _, l := range limits {
-		n, err := h.store.CountPending(l.client, l.user)
+		n, err := h.store.CountPending(l.client, l.key)
 		if err != nil {
 			logrus.Errorf("[OIDC provider] failed to count backchannel requests: %v", err)
 			return oidcerror.New(oidcerror.ServerError, "failed to create request")

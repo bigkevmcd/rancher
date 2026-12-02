@@ -31,6 +31,9 @@ const (
 	Label = "cattle.io/oidc-ciba"
 	// UserLabel holds the ID of the user the request asks, if there is one.
 	UserLabel = "cattle.io/oidc-ciba-user"
+	// CapKeyLabel holds the key the request is counted by, against the limits on pending requests.
+	// It is the user's ID or, if the user isn't known, a hash of the hint, never the hint itself.
+	CapKeyLabel = "cattle.io/oidc-ciba-capkey"
 	// ClientLabel holds the client ID of the request.
 	ClientLabel = "cattle.io/oidc-ciba-client"
 
@@ -67,6 +70,10 @@ type Request struct {
 	// UserID is the user asked to approve. It is empty when the user the client named isn't known,
 	// so that a client can't tell known from unknown users. Such requests are never approved.
 	UserID string `json:"userID,omitempty"`
+	// CapKey is what the request is counted by, against the limits on pending requests: the user's
+	// ID, or a key made from the hint if there is no user, so that known and unknown users are
+	// limited alike. It is kept as a label only, and is empty in requests stored before it existed.
+	CapKey string `json:"-"`
 	// Scopes are the scopes requested.
 	Scopes []string `json:"scopes"`
 	// AgentName and Rules are what the token will be, if approved. They are copied from the client
@@ -186,7 +193,7 @@ func (s *Store) Create(r *Request) error {
 	}
 	// Labels let requests be counted and listed. A value which isn't valid as a label is skipped, it
 	// then isn't counted.
-	for key, value := range map[string]string{UserLabel: r.UserID, ClientLabel: r.ClientID} {
+	for key, value := range map[string]string{UserLabel: r.UserID, CapKeyLabel: r.CapKey, ClientLabel: r.ClientID} {
 		if value != "" && len(validation.IsValidLabelValue(value)) == 0 {
 			secret.Labels[key] = value
 		}
@@ -312,15 +319,16 @@ func (s *Store) PendingForUser(userID string) ([]*Request, error) {
 	return pending, nil
 }
 
-// CountPending returns how many requests wait for approval, of the client and, if given, of the user.
-// It is read from the cache, so recent requests may be missing.
-func (s *Store) CountPending(clientID, userID string) (int, error) {
+// CountPending returns how many requests wait for approval, of the client and, if given, with the cap
+// key. It is read from the cache, so recent requests may be missing. Requests without a cap key are
+// not counted by key.
+func (s *Store) CountPending(clientID, capKey string) (int, error) {
 	set := labels.Set{Label: "true"}
 	if clientID != "" {
 		set[ClientLabel] = clientID
 	}
-	if userID != "" {
-		set[UserLabel] = userID
+	if capKey != "" {
+		set[CapKeyLabel] = capKey
 	}
 	requests, err := s.list(set)
 	if err != nil {
