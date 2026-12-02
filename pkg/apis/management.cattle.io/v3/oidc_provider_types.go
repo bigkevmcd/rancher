@@ -108,7 +108,44 @@ type OIDCClientBackchannel struct {
 	// +kubebuilder:default=120
 	// +optional
 	RequestExpirationSeconds int64 `json:"requestExpirationSeconds,omitempty"`
+	// Notification tells an external service about each new request, so that it can alert the user
+	// who is asked to approve it. It is only a notification: the user still approves in Rancher.
+	// +optional
+	Notification *OIDCClientBackchannelNotification `json:"notification,omitempty"`
 }
+
+// OIDCClientBackchannelNotification configures how the approver of a backchannel request is notified.
+type OIDCClientBackchannelNotification struct {
+	// Webhook is the service which Rancher sends each new request to.
+	Webhook OIDCClientNotificationWebhook `json:"webhook"`
+	// FailurePolicy is what happens to a request when the first attempt to notify fails. With Continue,
+	// the request is kept and Rancher keeps trying until it expires. With Fail, the request is refused
+	// with a server error, so that the agent doesn't wait for an approver who was not told.
+	// +kubebuilder:validation:Enum=Continue;Fail
+	// +kubebuilder:default=Continue
+	// +optional
+	FailurePolicy string `json:"failurePolicy,omitempty"`
+}
+
+// OIDCClientNotificationWebhook is a service which receives a JSON POST for each new request.
+type OIDCClientNotificationWebhook struct {
+	// URL is where the notification is sent. It must be https. Rancher refuses to connect to loopback,
+	// link-local and unspecified addresses, and doesn't follow redirects.
+	// +kubebuilder:validation:Pattern=`^https://.+`
+	URL string `json:"url"`
+	// SecretName is the name of a Secret in the cattle-oidc-client-secrets namespace which holds the key
+	// the notifications are signed with (HMAC-SHA256), in the key "hmac-key". The Secret must have the
+	// label cattle.io/oidc-notification set to "true".
+	// +kubebuilder:validation:MinLength=1
+	SecretName string `json:"secretName"`
+}
+
+const (
+	// NotificationFailurePolicyContinue keeps a request whose first notification failed.
+	NotificationFailurePolicyContinue = "Continue"
+	// NotificationFailurePolicyFail refuses a request whose first notification failed.
+	NotificationFailurePolicyFail = "Fail"
+)
 
 // OIDCClientBackchannelScope names a set of rules for backchannel requests.
 type OIDCClientBackchannelScope struct {

@@ -60,6 +60,45 @@ spec:
                       AgentName identifies the agent in audit records and must be a valid DNS label. It defaults
                       to the name of the client.
                     type: string
+                  notification:
+                    description: |-
+                      Notification tells an external service about each new request, so that it can alert the user
+                      who is asked to approve it. It is only a notification: the user still approves in Rancher.
+                    properties:
+                      failurePolicy:
+                        default: Continue
+                        description: |-
+                          FailurePolicy is what happens to a request when the first attempt to notify fails. With Continue,
+                          the request is kept and Rancher keeps trying until it expires. With Fail, the request is refused
+                          with a server error, so that the agent doesn't wait for an approver who was not told.
+                        enum:
+                        - Continue
+                        - Fail
+                        type: string
+                      webhook:
+                        description: Webhook is the service which Rancher sends each
+                          new request to.
+                        properties:
+                          secretName:
+                            description: |-
+                              SecretName is the name of a Secret in the cattle-oidc-client-secrets namespace which holds the key
+                              the notifications are signed with (HMAC-SHA256), in the key "hmac-key". The Secret must have the
+                              label cattle.io/oidc-notification set to "true".
+                            minLength: 1
+                            type: string
+                          url:
+                            description: |-
+                              URL is where the notification is sent. It must be https. Rancher refuses to connect to loopback,
+                              link-local and unspecified addresses, and doesn't follow redirects.
+                            pattern: ^https://.+
+                            type: string
+                        required:
+                        - secretName
+                        - url
+                        type: object
+                    required:
+                    - webhook
+                    type: object
                   requestExpirationSeconds:
                     default: 120
                     description: |-
