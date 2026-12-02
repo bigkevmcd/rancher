@@ -32,6 +32,7 @@ func newRequest(t *testing.T, mutate func(r *Request)) (*Request, string) {
 		ID:              id,
 		ClientID:        "client-1",
 		UserID:          "u-1",
+		CapKey:          "u-1",
 		Scopes:          []string{"read"},
 		AgentName:       "agent",
 		Rules:           []ext.TokenAgentRule{{Verbs: []string{"get"}, APIGroups: []string{""}, Resources: []string{"pods"}}},
@@ -254,8 +255,8 @@ func TestStorePending(t *testing.T) {
 	add(func(r *Request) { r.Status = Approved })
 	add(func(r *Request) { r.Status = Denied })
 	add(func(r *Request) { r.ExpiresAt = now.Add(-time.Second) })
-	add(func(r *Request) { r.UserID = "u-2" })
-	add(func(r *Request) { r.UserID = ""; r.ClientID = "client-2" })
+	add(func(r *Request) { r.UserID = "u-2"; r.CapKey = "u-2" })
+	add(func(r *Request) { r.UserID = ""; r.CapKey = "hint-abc"; r.ClientID = "client-2" })
 	add(func(r *Request) { r.ClientID = "client-2" })
 
 	pending, err := store.PendingForUser("u-1")
@@ -265,8 +266,8 @@ func TestStorePending(t *testing.T) {
 	assert.Contains(t, ids, mine.ID)
 
 	for _, test := range []struct {
-		client, user string
-		want         int
+		client, key string
+		want        int
 	}{
 		{"client-1", "u-1", 1},
 		{"client-1", "", 2},
@@ -274,11 +275,50 @@ func TestStorePending(t *testing.T) {
 		{"", "u-1", 2},
 		{"", "", 4},
 		{"client-9", "", 0},
+		{"client-2", "hint-abc", 1},
+		{"", "hint-abc", 1},
+		{"client-1", "hint-abc", 0},
 	} {
-		got, err := store.CountPending(test.client, test.user)
+		got, err := store.CountPending(test.client, test.key)
 		require.NoError(t, err)
-		assert.Equal(t, test.want, got, "client %q user %q", test.client, test.user)
+		assert.Equal(t, test.want, got, "client %q key %q", test.client, test.key)
 	}
+}
+
+func TestStoreCapKey(t *testing.T) {
+	t.Run("an unresolved request is never listed for a user, whatever its cap key", func(t *testing.T) {
+		store, _ := newStore()
+		r, _ := newRequest(t, func(r *Request) { r.UserID = ""; r.CapKey = "u-1" })
+		require.NoError(t, store.Create(r))
+		pending, err := store.PendingForUser("u-1")
+		require.NoError(t, err)
+		assert.Empty(t, pending)
+	})
+
+	t.Run("a request stored without a cap key loads, and is not counted", func(t *testing.T) {
+		store, secrets := newStore()
+		r, _ := newRequest(t, nil)
+		require.NoError(t, store.Create(r))
+		delete(secrets.Items[Namespace+"/"+r.ID].Labels, CapKeyLabel)
+
+		got, err := store.Get(r.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "u-1", got.UserID)
+		n, err := store.CountPending("client-1", "u-1")
+		require.NoError(t, err)
+		assert.Zero(t, n)
+		pending, err := store.PendingForUser("u-1")
+		require.NoError(t, err)
+		assert.Len(t, pending, 1, "the user still sees it")
+	})
+
+	t.Run("the cap key is not kept in the stored request", func(t *testing.T) {
+		store, secrets := newStore()
+		r, _ := newRequest(t, func(r *Request) { r.UserID = ""; r.CapKey = "hint-abc" })
+		require.NoError(t, store.Create(r))
+		assert.Equal(t, "hint-abc", secrets.Items[Namespace+"/"+r.ID].Labels[CapKeyLabel])
+		assert.NotContains(t, string(secrets.Items[Namespace+"/"+r.ID].Data[dataKey]), "hint-abc")
+	})
 }
 
 func TestStoreRemoveExpired(t *testing.T) {

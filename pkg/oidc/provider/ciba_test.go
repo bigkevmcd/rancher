@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +36,7 @@ import (
 	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 )
 
@@ -185,9 +190,19 @@ func basic(r *http.Request, id, secret string) {
 }
 
 func (f *cibaFixture) authorize(form url.Values) *httptest.ResponseRecorder {
+	return f.authorizeAs(cibaClientID, form)
+}
+
+// addClient adds a client which can make backchannel requests, with the secret of the first one.
+func (f *cibaFixture) addClient(clientID string) {
+	f.clients.clients[clientID] = backchannelClient("ops-"+clientID, clientID)
+	f.clients.secrets[clientID] = cibaClientSecret
+}
+
+func (f *cibaFixture) authorizeAs(clientID string, form url.Values) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodPost, "/oidc/bc-authorize", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	basic(r, cibaClientID, cibaClientSecret)
+	basic(r, clientID, cibaClientSecret)
 	w := httptest.NewRecorder()
 	f.handler.authorizeEndpoint(w, r)
 	return w
@@ -491,12 +506,90 @@ func TestBackchannelAuthorize(t *testing.T) {
 
 	t.Run("limits the requests of a client for unknown users", func(t *testing.T) {
 		f := newCIBAFixture(t, nil)
-		for range cibaMaxPendingPerClient {
-			f.start(t, "nobody")
+		for i := range cibaMaxPendingPerClient {
+			f.start(t, fmt.Sprintf("nobody-%d", i))
 		}
-		w := f.authorize(authForm("nobody"))
+		w := f.authorize(authForm("nobody-extra"))
 		assert.Contains(t, w.Body.String(), "too many pending requests")
 		assert.Contains(t, w.Body.String(), "invalid_request")
+	})
+
+	t.Run("a known and an unknown hint are limited alike for one client", func(t *testing.T) {
+		refused := func(hint string) *httptest.ResponseRecorder {
+			f := newCIBAFixture(t, nil)
+			for range cibaMaxPendingPerPair {
+				f.start(t, hint)
+			}
+			return f.authorize(authForm(hint))
+		}
+		known, unknown := refused("alice"), refused("nobody")
+		assert.Equal(t, http.StatusBadRequest, known.Code)
+		assert.Contains(t, known.Body.String(), "too many pending requests")
+		assert.Equal(t, known.Code, unknown.Code)
+		assert.Equal(t, known.Body.String(), unknown.Body.String())
+		assert.Equal(t, known.Header(), unknown.Header())
+	})
+
+	t.Run("a known and an unknown hint are limited alike across clients", func(t *testing.T) {
+		refused := func(hint string) *httptest.ResponseRecorder {
+			f := newCIBAFixture(t, nil)
+			clients := []string{cibaClientID, "client-2", "client-3", "client-4"}
+			for _, id := range clients[1:] {
+				f.addClient(id)
+			}
+			// Three from each client, within the limit of each client, until the user's limit is reached.
+			for n := range cibaMaxPendingPerUser {
+				w := f.authorizeAs(clients[n/cibaMaxPendingPerPair], authForm(hint))
+				require.Equal(t, http.StatusOK, w.Code, "request %d: %s", n+1, w.Body.String())
+			}
+			return f.authorizeAs("client-4", authForm(hint))
+		}
+		known, unknown := refused("alice"), refused("nobody")
+		assert.Equal(t, http.StatusBadRequest, known.Code)
+		assert.Contains(t, known.Body.String(), "too many pending requests")
+		assert.Equal(t, known.Code, unknown.Code)
+		assert.Equal(t, known.Body.String(), unknown.Body.String())
+	})
+
+	t.Run("different unknown hints do not share a count", func(t *testing.T) {
+		f := newCIBAFixture(t, nil)
+		for range cibaMaxPendingPerPair {
+			f.start(t, "nobody")
+		}
+		assert.Contains(t, f.authorize(authForm("nobody")).Body.String(), "too many pending requests")
+		f.start(t, "nobody-else")
+	})
+
+	t.Run("an unknown hint is counted by a key, which is not the hint", func(t *testing.T) {
+		f := newCIBAFixture(t, nil)
+		hint := "secret.name@example.com"
+		id := f.start(t, hint)
+		assert.Empty(t, f.request(t, id).UserID, "nobody can approve it")
+
+		keys := 0
+		for _, secret := range f.secrets.Items {
+			for name, value := range secret.Labels {
+				assert.NotContains(t, name+value, hint)
+				assert.NotContains(t, name+value, "secret.name")
+				if strings.HasPrefix(value, "hint-") {
+					keys++
+				}
+			}
+			assert.NotContains(t, string(secret.Data["request"]), hint)
+		}
+		assert.Equal(t, 1, keys, "the cap key is a label of the request")
+	})
+
+	t.Run("a known and an unknown hint get responses of the same shape", func(t *testing.T) {
+		f := newCIBAFixture(t, nil)
+		fields := func(hint string) []string {
+			w := f.authorize(authForm(hint))
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var body map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+			return slices.Sorted(maps.Keys(body))
+		}
+		assert.Equal(t, fields("alice"), fields("nobody"))
 	})
 
 	t.Run("expired requests do not count towards the limit", func(t *testing.T) {
@@ -506,6 +599,15 @@ func TestBackchannelAuthorize(t *testing.T) {
 		}
 		f.clock = f.clock.Add(121 * time.Second)
 		f.start(t, "alice")
+	})
+
+	t.Run("expired requests for an unknown hint do not count either", func(t *testing.T) {
+		f := newCIBAFixture(t, nil)
+		for range cibaMaxPendingPerPair {
+			f.start(t, "nobody")
+		}
+		f.clock = f.clock.Add(121 * time.Second)
+		f.start(t, "nobody")
 	})
 
 	t.Run("is rate limited", func(t *testing.T) {
@@ -1319,4 +1421,38 @@ func errorCode(t *testing.T, w *httptest.ResponseRecorder) string {
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
 	return body.Error
+}
+
+func TestCapKey(t *testing.T) {
+	t.Run("is the user for a known user", func(t *testing.T) {
+		assert.Equal(t, "u-1", capKey("u-1", "alice"))
+		assert.Equal(t, "u-1", capKey("u-1", "other hint of alice"))
+	})
+
+	t.Run("is a hash of the hint for an unknown user", func(t *testing.T) {
+		key := capKey("", "nobody")
+		assert.Equal(t, key, capKey("", "nobody"))
+		assert.NotEqual(t, key, capKey("", "nobody-else"))
+		assert.NotContains(t, key, "nobody")
+		assert.True(t, strings.HasPrefix(key, "hint-"))
+		// The key of SHA-256 of the hint, so that it can't be read back without guessing the hint.
+		assert.Equal(t, "hint-"+sha256Hex("nobody")[:40], key)
+	})
+
+	t.Run("is a valid label value, whatever the hint", func(t *testing.T) {
+		for _, hint := range []string{"nobody", "a b/c:d@e", strings.Repeat("x", cibaMaxLoginHint), "ünï", "-.-"} {
+			key := capKey("", hint)
+			assert.Empty(t, validation.IsValidLabelValue(key), hint)
+			assert.LessOrEqual(t, len(key), 63)
+		}
+	})
+
+	t.Run("does not collide with a user ID", func(t *testing.T) {
+		assert.NotEqual(t, "hint-"+strings.Repeat("0", 40), capKey("", "x"))
+	})
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
