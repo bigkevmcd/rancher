@@ -62,6 +62,10 @@ const (
 // errNotApprovable is the reason an approval is refused, e.g. for another user's request.
 var errNotApprovable = errors.New("request can't be approved")
 
+// errApproverNotNotified is the answer to a request which is refused because the first notification of
+// the approver failed, for a client whose failure policy is Fail.
+var errApproverNotNotified = oidcerror.New(oidcerror.ServerError, "the approver could not be notified")
+
 // clientAuthenticator authenticates the client of a request.
 type clientAuthenticator interface {
 	authenticateClient(r *http.Request, recordUse bool) (*v3.OIDCClient, *oidcerror.Error)
@@ -90,6 +94,13 @@ type cibaHandler struct {
 	// limiter limits the requests which cause writes or work, as a whole.
 	limiter *rate.Limiter
 	now     func() time.Time
+
+	// notifiers returns the notifier of a client. Without it, no one is notified.
+	notifiers notifierFactory
+	// username returns the username of a user, for the notification.
+	username func(userID string) (string, error)
+	// serverURL returns the URL of the Rancher server, for the link in the notification.
+	serverURL func() string
 }
 
 func newCIBAHandler(store *ciba.Store, clients clientAuthenticator, resolver userResolver,
@@ -148,6 +159,9 @@ func (h *cibaHandler) authorizeEndpoint(w http.ResponseWriter, r *http.Request) 
 		status := http.StatusBadRequest
 		if oidcErr.Error == oidcerror.ServerError {
 			status = http.StatusInternalServerError
+		}
+		if oidcErr == errApproverNotNotified {
+			status = http.StatusServiceUnavailable
 		}
 		h.writeError(w, oidcErr, status)
 		return
@@ -245,6 +259,10 @@ func (h *cibaHandler) createRequest(r *http.Request, client *v3.OIDCClient) (*au
 		IntervalSeconds: cibaDefaultInterval,
 		SecretHash:      ciba.HashSecret(secret),
 	}
+	notify := h.notifiers != nil && notificationWebhook(client) != nil
+	if notify {
+		req.Notification = initialNotificationState(userID, now)
+	}
 	if err := h.store.Create(req); err != nil {
 		logrus.Errorf("[OIDC provider] failed to store backchannel request: %v", err)
 		return nil, oidcerror.New(oidcerror.ServerError, "failed to create request")
@@ -252,6 +270,12 @@ func (h *cibaHandler) createRequest(r *http.Request, client *v3.OIDCClient) (*au
 
 	// Which user, if any, is not logged: that is for the user's own request list.
 	logrus.Infof("[OIDC provider] backchannel request %s from client %s for scopes %v", id, client.Name, scopes)
+
+	if notify && req.Notification.State == ciba.NotificationPending {
+		if oidcErr := h.notifyFirst(r.Context(), client, req); oidcErr != nil {
+			return nil, oidcErr
+		}
+	}
 
 	return &authorizeResponse{
 		AuthReqID: ciba.AuthReqID(id, secret),
