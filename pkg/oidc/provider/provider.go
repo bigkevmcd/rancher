@@ -14,6 +14,7 @@ import (
 	oidcerror "github.com/rancher/rancher/pkg/oidc/provider/error"
 	"github.com/rancher/rancher/pkg/oidc/provider/session"
 	"github.com/rancher/rancher/pkg/oidc/randomstring"
+	"github.com/rancher/rancher/pkg/settings"
 	corecontrollers "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	"github.com/sirupsen/logrus"
 	v1 "k8s.io/api/core/v1"
@@ -89,6 +90,17 @@ func NewProvider(ctx context.Context, extTokenStore *exttokenstore.SystemStore, 
 	cibaHandler := newCIBAHandler(cibaStore, tokenHandler, newUserResolver(userLister), oidcClientCache, extTokenStore,
 		// Approving takes a login token, which is what the authorize endpoint accepts too.
 		authHandler.getAndVerifyRancherTokenFromRequest)
+	cibaHandler.notifiers = webhookNotifierFor(secretCache, newWebhookHTTPClient(refuseBlockedConnection, nil), time.Now)
+	cibaHandler.username = func(userID string) (string, error) {
+		user, err := userLister.Get(userID)
+		if err != nil {
+			return "", err
+		}
+		return user.Username, nil
+	}
+	cibaHandler.serverURL = settings.ServerURL.Get
+	// Every replica runs the loop, and the claim of a request keeps all but one from sending it.
+	go cibaHandler.runDeliveries(ctx, notificationLoopInterval, cibaEnabled)
 	tokenHandler.ciba = cibaHandler
 	cibaHandler.signIDToken = tokenHandler.signIDTokenClaims
 

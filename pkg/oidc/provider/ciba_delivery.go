@@ -11,6 +11,7 @@ import (
 	oidcerror "github.com/rancher/rancher/pkg/oidc/provider/error"
 	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 // Delivery of notifications. A request is delivered once the first attempt, made while it is created,
@@ -166,4 +167,120 @@ func (h *cibaHandler) logDelivery(id, clientName string, attempt int, err error)
 		return
 	}
 	logrus.Infof("[OIDC provider] notification of backchannel request %s of client %s delivered (attempt %d)", id, clientName, attempt)
+}
+
+// runDeliveries runs the delivery loop until the context is done. A tick is skipped while enabled
+// returns false. Every replica runs it: a request is claimed before it is sent, so that one sends it.
+func (h *cibaHandler) runDeliveries(ctx context.Context, every time.Duration, enabled func() bool) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if enabled() {
+				h.deliverDue(ctx)
+			}
+		}
+	}
+}
+
+// deliverDue delivers the notifications which are due. The requests are read from the cache, which may
+// be behind: deliverOne reads each again before it acts.
+func (h *cibaHandler) deliverDue(ctx context.Context) {
+	requests, err := h.store.ListAll()
+	if err != nil {
+		logrus.Errorf("[OIDC provider] failed to list backchannel requests: %v", err)
+		return
+	}
+	now := h.now()
+	for _, req := range requests {
+		if ctx.Err() != nil {
+			return
+		}
+		if deliveryDecision(req, now) != deliverNothing {
+			h.deliverOne(ctx, req.ID)
+		}
+	}
+}
+
+var errNothingToDeliver = errors.New("nothing to deliver")
+
+// deliverOne skips the request or claims it and sends it, as it is stored now. The claim is an update
+// of the stored request, which fails if another replica changed it in between, so of those which claim
+// it at once, one sends.
+func (h *cibaHandler) deliverOne(ctx context.Context, id string) {
+	now := h.now()
+	var action deliveryAction
+	req, err := h.store.Update(id, func(r *ciba.Request) error {
+		action = deliveryDecision(r, now)
+		switch action {
+		case deliverSkip:
+			r.Notification = &ciba.NotificationState{State: ciba.NotificationSkipped, Attempts: r.Notification.Attempts, LastError: r.Notification.LastError}
+		case deliverSend:
+			r.Notification.ClaimedUntil = now.Add(notificationClaim)
+		default:
+			return errNothingToDeliver
+		}
+		return nil
+	})
+	if err != nil {
+		if !errors.Is(err, errNothingToDeliver) && !apierrors.IsNotFound(err) {
+			logrus.Errorf("[OIDC provider] failed to claim backchannel request %s for notification: %v", id, err)
+		}
+		return
+	}
+	if action == deliverSkip {
+		logrus.Infof("[OIDC provider] notification of backchannel request %s skipped", id)
+		return
+	}
+
+	client, err := h.clientByID(req.ClientID)
+	if err != nil {
+		// The claim lapses, and the request is tried again.
+		logrus.Errorf("[OIDC provider] failed to look up the client of backchannel request %s: %v", id, err)
+		return
+	}
+	if client == nil || notificationWebhook(client) == nil {
+		// The client or its webhook was removed since the request was made.
+		h.skip(id)
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, webhookTimeout)
+	defer cancel()
+	err = h.deliver(ctx, client, req)
+	h.logDelivery(id, client.Name, req.Notification.Attempts+1, err)
+	h.recordAttempt(id, err, req.ExpiresAt)
+}
+
+// skip ends the notification of a request.
+func (h *cibaHandler) skip(id string) {
+	_, err := h.store.Update(id, func(r *ciba.Request) error {
+		if r.Notification == nil || r.Notification.State != ciba.NotificationPending {
+			return errNotificationNotPending
+		}
+		r.Notification.State = ciba.NotificationSkipped
+		r.Notification.ClaimedUntil = time.Time{}
+		r.Notification.NextAttemptAt = time.Time{}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errNotificationNotPending) && !apierrors.IsNotFound(err) {
+		logrus.Errorf("[OIDC provider] failed to skip notification of backchannel request %s: %v", id, err)
+	}
+	logrus.Infof("[OIDC provider] notification of backchannel request %s skipped: the client has no webhook", id)
+}
+
+// clientByID returns the client with the client ID, or nil if there is none.
+func (h *cibaHandler) clientByID(clientID string) (*v3.OIDCClient, error) {
+	clients, err := h.oidc.List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range clients {
+		if c.Status.ClientID == clientID {
+			return c, nil
+		}
+	}
+	return nil, nil
 }
