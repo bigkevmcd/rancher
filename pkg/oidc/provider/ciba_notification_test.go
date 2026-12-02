@@ -201,3 +201,41 @@ func TestNextAttemptStopsAtTheMaximum(t *testing.T) {
 	_, ok = nextAttempt(&ciba.NotificationState{Attempts: notificationMaxAttempts}, notificationNow, expires)
 	assert.False(t, ok)
 }
+
+func TestNewNotificationForAnUnresolvedHint(t *testing.T) {
+	req := notifiableRequest()
+	req.UserID = ""
+
+	n := newNotification(req, notifiableClient(), "", notificationNow)
+
+	assert.True(t, n.Unresolved)
+	assert.Equal(t, NotificationSubject{}, n.Subject)
+	data, err := json.Marshal(n)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"unresolved":true`)
+	assert.Contains(t, string(data), `"subject":{"id":"","username":""}`)
+}
+
+func TestNewNotificationOmitsUnresolvedWhenResolved(t *testing.T) {
+	n := newNotification(notifiableRequest(), notifiableClient(), "alice", notificationNow)
+	assert.False(t, n.Unresolved)
+	data, err := json.Marshal(n)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "unresolved")
+}
+
+func TestUnresolvedNotificationCarriesNoCredentials(t *testing.T) {
+	req := notifiableRequest()
+	req.UserID = ""
+	secret := "the-auth-req-secret-part"
+	req.SecretHash = ciba.HashSecret(secret)
+
+	n := newNotification(req, notifiableClient(), "someone", notificationNow)
+	n.ApprovalURL = approvalURL("https://rancher.example.com", req.ID)
+	data, err := json.Marshal(n)
+	require.NoError(t, err)
+
+	for _, value := range []string{secret, ciba.AuthReqID(req.ID, secret), req.SecretHash, "github_user://42", "someone", "u-1"} {
+		assert.NotContains(t, string(data), value)
+	}
+}

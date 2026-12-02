@@ -64,10 +64,17 @@ type Notification struct {
 	ID   string `json:"id"`
 	Type string `json:"type"`
 	// Client is the name of the OIDCClient.
-	Client  string              `json:"client"`
-	Agent   string              `json:"agent"`
+	Client string `json:"client"`
+	Agent  string `json:"agent"`
+	// Subject is the user asked to approve. It is empty when Unresolved.
 	Subject NotificationSubject `json:"subject"`
-	Scopes  []string            `json:"scopes"`
+	// Unresolved is true, and Subject empty, for a request whose login_hint named no user who may approve.
+	// Such notifications are only sent for clients whose failure policy is Fail, to every request, so that
+	// how long the request takes, and whether it is refused, doesn't tell if the user exists. Nobody can
+	// approve such a request: a receiver must ignore it or route it, e.g. as a health check of the
+	// webhook, and must not show it to a person as something to approve. It is omitted when false.
+	Unresolved bool     `json:"unresolved,omitempty"`
+	Scopes     []string `json:"scopes"`
 	// Rules are the rules the agent token will have if the request is approved.
 	Rules []ext.TokenAgentRule `json:"rules"`
 	// BindingMessage is the message of the agent, as plain text. A receiver must show it as the agent's
@@ -90,19 +97,25 @@ type NotificationSubject struct {
 }
 
 // newNotification describes a request to the user asked to approve it. It copies fields one by one,
-// so that nothing is sent which isn't named here.
+// so that nothing is sent which isn't named here. A request with no user is described as unresolved, with
+// an empty subject: the username given is not used for it.
 func newNotification(req *ciba.Request, client *v3.OIDCClient, username string, now time.Time) Notification {
 	attempt := 1
 	if req.Notification != nil {
 		attempt = req.Notification.Attempts + 1
 	}
 	message := plainText(req.BindingMessage)
+	subject, unresolved := NotificationSubject{ID: req.UserID, Username: username}, false
+	if req.UserID == "" {
+		subject, unresolved = NotificationSubject{}, true
+	}
 	return Notification{
 		ID:                      req.ID,
 		Type:                    notificationTypeRequested,
 		Client:                  client.Name,
 		Agent:                   req.AgentName,
-		Subject:                 NotificationSubject{ID: req.UserID, Username: username},
+		Subject:                 subject,
+		Unresolved:              unresolved,
 		Scopes:                  req.Scopes,
 		Rules:                   req.Rules,
 		BindingMessage:          message,

@@ -14,8 +14,10 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
-// Delivery of notifications. A request is delivered once the first attempt, made while it is created,
-// is received, or by the delivery loop, which tries again until the request expires. Delivery is at
+// Delivery of notifications. With the failure policy Continue, nothing is sent while the client waits:
+// the delivery loop, which a new request wakes, sends the notification and tries again until the request
+// expires. With Fail, the first attempt is made while the client waits, for every request, so that a
+// refusal doesn't tell if the user exists, and the loop makes the others. Delivery is at
 // least once: a replica which dies after sending leaves the request claimed, and another sends it again
 // when the claim lapses. The receiver drops repeats by the idempotency key. What is decided is in the
 // pure functions of this file, the effects are in the methods of cibaHandler.
@@ -27,7 +29,8 @@ const (
 	notificationMaxError = 200
 	// notificationLoopInterval is how often the delivery loop looks for requests which are due.
 	notificationLoopInterval = 5 * time.Second
-	// notificationFirstAttemptTimeout is how long a request waits for the first attempt.
+	// notificationFirstAttemptTimeout is how long a request of a client with the Fail policy waits for the
+	// first attempt.
 	notificationFirstAttemptTimeout = 3 * time.Second
 )
 
@@ -90,14 +93,20 @@ func shorten(s string, limit int) string {
 	return strings.ToValidUTF8(s[:limit], "")
 }
 
-// initialNotificationState is the state of a new request of a client with a webhook. A request which
-// asks no known user is skipped. The others are claimed by the request which creates them, which makes
-// the first attempt, so that the delivery loop leaves them alone for the while.
-func initialNotificationState(userID string, now time.Time) *ciba.NotificationState {
+// initialNotificationState is the state of a new request of a client with a webhook. With the policy
+// Continue, a request which asks no known user is skipped, and the others are pending and due at once:
+// the delivery loop, which is woken, sends them, and nothing is sent while the client waits. With
+// the policy Fail, every request is pending and claimed by the request which creates it, which makes the
+// first attempt, so that the delivery loop leaves it alone for the while. If the request is lost before
+// the attempt is recorded, the claim lapses, and the loop skips one which asks no user.
+func initialNotificationState(userID string, now time.Time, fail bool) *ciba.NotificationState {
+	if fail {
+		return &ciba.NotificationState{State: ciba.NotificationPending, ClaimedUntil: now.Add(notificationClaim)}
+	}
 	if userID == "" {
 		return &ciba.NotificationState{State: ciba.NotificationSkipped}
 	}
-	return &ciba.NotificationState{State: ciba.NotificationPending, ClaimedUntil: now.Add(notificationClaim)}
+	return &ciba.NotificationState{State: ciba.NotificationPending}
 }
 
 // deliver sends the notification of a request: the notifier of the client is built, and the
@@ -111,7 +120,8 @@ func (h *cibaHandler) deliver(ctx context.Context, client *v3.OIDCClient, req *c
 		return errors.New("the client has no webhook")
 	}
 	var username string
-	if h.username != nil {
+	// There is no user to look up for an unresolved request.
+	if h.username != nil && req.UserID != "" {
 		if username, err = h.username(req.UserID); err != nil {
 			return errors.New("the username of the approver can't be looked up")
 		}
@@ -124,8 +134,11 @@ func (h *cibaHandler) deliver(ctx context.Context, client *v3.OIDCClient, req *c
 }
 
 // notifyFirst makes the first attempt to notify the approver of a request just created, while the client
-// waits for the answer. If it fails, a client with the Fail policy is refused and the request deleted, and
-// with Continue, the delivery loop tries again.
+// waits for the answer. It is only made for clients with the Fail policy, for every request, including one
+// whose hint named no user, which is sent as unresolved (see Notification): so that the time taken and
+// the outcome depend on the webhook only. If it fails, the client is refused and the request deleted. If
+// it succeeds, the notification of a request with no user is over, as nobody can approve it, and the
+// others are recorded as delivered.
 func (h *cibaHandler) notifyFirst(ctx context.Context, client *v3.OIDCClient, req *ciba.Request) *oidcerror.Error {
 	ctx, cancel := context.WithTimeout(ctx, notificationFirstAttemptTimeout)
 	defer cancel()
@@ -137,6 +150,10 @@ func (h *cibaHandler) notifyFirst(ctx context.Context, client *v3.OIDCClient, re
 			logrus.Errorf("[OIDC provider] failed to delete backchannel request %s: %v", req.ID, delErr)
 		}
 		return errApproverNotNotified
+	}
+	if req.UserID == "" {
+		h.skip(req.ID, "it asks no user")
+		return nil
 	}
 	h.recordAttempt(req.ID, err, req.ExpiresAt)
 	return nil
@@ -169,8 +186,8 @@ func (h *cibaHandler) logDelivery(id, clientName string, attempt int, err error)
 	logrus.Infof("[OIDC provider] notification of backchannel request %s of client %s delivered (attempt %d)", id, clientName, attempt)
 }
 
-// runDeliveries runs the delivery loop until the context is done. A tick is skipped while enabled
-// returns false. Every replica runs it: a request is claimed before it is sent, so that one sends it.
+// runDeliveries runs the delivery loop until the context is done. It looks for requests which are due
+// at every tick, and when it is woken by a new request. Nothing is done while enabled returns false. Every replica runs it: a request is claimed before it is sent, so that one sends it.
 func (h *cibaHandler) runDeliveries(ctx context.Context, every time.Duration, enabled func() bool) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
@@ -179,9 +196,10 @@ func (h *cibaHandler) runDeliveries(ctx context.Context, every time.Duration, en
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if enabled() {
-				h.deliverDue(ctx)
-			}
+		case <-h.wake:
+		}
+		if enabled() {
+			h.deliverDue(ctx)
 		}
 	}
 }
@@ -244,7 +262,7 @@ func (h *cibaHandler) deliverOne(ctx context.Context, id string) {
 	}
 	if client == nil || notificationWebhook(client) == nil {
 		// The client or its webhook was removed since the request was made.
-		h.skip(id)
+		h.skip(id, "the client has no webhook")
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, webhookTimeout)
@@ -254,8 +272,8 @@ func (h *cibaHandler) deliverOne(ctx context.Context, id string) {
 	h.recordAttempt(id, err, req.ExpiresAt)
 }
 
-// skip ends the notification of a request.
-func (h *cibaHandler) skip(id string) {
+// skip ends the notification of a request, for the reason, which is logged.
+func (h *cibaHandler) skip(id, reason string) {
 	_, err := h.store.Update(id, func(r *ciba.Request) error {
 		if r.Notification == nil || r.Notification.State != ciba.NotificationPending {
 			return errNotificationNotPending
@@ -268,7 +286,7 @@ func (h *cibaHandler) skip(id string) {
 	if err != nil && !errors.Is(err, errNotificationNotPending) && !apierrors.IsNotFound(err) {
 		logrus.Errorf("[OIDC provider] failed to skip notification of backchannel request %s: %v", id, err)
 	}
-	logrus.Infof("[OIDC provider] notification of backchannel request %s skipped: the client has no webhook", id)
+	logrus.Infof("[OIDC provider] notification of backchannel request %s skipped: %s", id, reason)
 }
 
 // clientByID returns the client with the client ID, or nil if there is none.

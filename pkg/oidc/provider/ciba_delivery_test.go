@@ -151,10 +151,19 @@ func newNotifyFixture(t *testing.T, policy string) (*cibaFixture, *fakeNotifier)
 	return f, fn
 }
 
+// startAndDeliver starts a request and lets the delivery loop make the first attempt, which isn't made
+// while the client waits.
+func (f *cibaFixture) startAndDeliver(t *testing.T, hint string, extra ...string) string {
+	t.Helper()
+	authReqID := f.start(t, hint, extra...)
+	f.handler.deliverDue(context.Background())
+	return authReqID
+}
+
 func TestCreateRequestNotifiesTheApproverOnce(t *testing.T) {
 	f, fn := newNotifyFixture(t, "")
 
-	authReqID := f.start(t, "alice", "binding_message", "Restart the web pods", "scope", "read-pods openid")
+	authReqID := f.startAndDeliver(t, "alice", "binding_message", "Restart the web pods", "scope", "read-pods openid")
 
 	got := fn.notifications()
 	require.Len(t, got, 1)
@@ -183,7 +192,7 @@ func TestCreateRequestNotifiesTheApproverOnce(t *testing.T) {
 }
 
 func TestCreateRequestFirstAttemptIsShort(t *testing.T) {
-	f, fn := newNotifyFixture(t, "")
+	f, fn := newNotifyFixture(t, v3.NotificationFailurePolicyFail)
 	before := time.Now()
 
 	f.start(t, "alice")
@@ -219,7 +228,7 @@ func TestCreateRequestContinuesWhenTheFirstNotificationFails(t *testing.T) {
 			f, fn := newNotifyFixture(t, policy)
 			fn.setFail(errors.New("the webhook answered with status 500"))
 
-			authReqID := f.start(t, "alice")
+			authReqID := f.startAndDeliver(t, "alice")
 
 			req := f.request(t, authReqID)
 			assert.Equal(t, &ciba.NotificationState{
@@ -271,7 +280,7 @@ func TestCreateRequestWhenTheNotifierCantBeBuilt(t *testing.T) {
 func TestDeliveryLoopRetriesUntilDelivered(t *testing.T) {
 	f, fn := newNotifyFixture(t, "")
 	fn.setFail(errors.New("the webhook answered with status 500"))
-	authReqID := f.start(t, "alice")
+	authReqID := f.startAndDeliver(t, "alice")
 	require.Len(t, fn.notifications(), 1)
 
 	f.clock = f.clock.Add(time.Second) // due
@@ -298,7 +307,7 @@ func TestDeliveryLoopRetriesUntilDelivered(t *testing.T) {
 func TestDeliveryLoopWaitsUntilDue(t *testing.T) {
 	f, fn := newNotifyFixture(t, "")
 	fn.setFail(errors.New("boom"))
-	f.start(t, "alice")
+	f.startAndDeliver(t, "alice")
 
 	f.clock = f.clock.Add(500 * time.Millisecond)
 	f.handler.deliverDue(context.Background())
@@ -309,7 +318,7 @@ func TestDeliveryLoopWaitsUntilDue(t *testing.T) {
 func TestDeliveryLoopStopsAtExpiry(t *testing.T) {
 	f, fn := newNotifyFixture(t, "")
 	fn.setFail(errors.New("boom"))
-	authReqID := f.start(t, "alice") // expires in 120 seconds
+	authReqID := f.startAndDeliver(t, "alice") // expires in 120 seconds
 	f.clock = f.clock.Add(121 * time.Second)
 
 	f.handler.deliverDue(context.Background())
@@ -321,7 +330,7 @@ func TestDeliveryLoopStopsAtExpiry(t *testing.T) {
 func TestDeliveryLoopGivesUpWhenThereIsNoTimeForAnotherAttempt(t *testing.T) {
 	f, fn := newNotifyFixture(t, "")
 	fn.setFail(errors.New("boom"))
-	authReqID := f.start(t, "alice")
+	authReqID := f.startAndDeliver(t, "alice")
 	f.clock = f.clock.Add(119500 * time.Millisecond) // the next attempt would be after the expiry
 
 	f.handler.deliverDue(context.Background())
@@ -336,7 +345,7 @@ func TestDeliveryLoopGivesUpWhenThereIsNoTimeForAnotherAttempt(t *testing.T) {
 func TestDeliveryLoopSkipsDecidedRequests(t *testing.T) {
 	f, fn := newNotifyFixture(t, "")
 	fn.setFail(errors.New("boom"))
-	authReqID := f.start(t, "alice")
+	authReqID := f.startAndDeliver(t, "alice")
 	require.Equal(t, http.StatusNoContent, f.approve("user-1", idOf(authReqID)).Code)
 	f.clock = f.clock.Add(time.Second)
 
@@ -349,7 +358,7 @@ func TestDeliveryLoopSkipsDecidedRequests(t *testing.T) {
 func TestDeliveryLoopSkipsRequestsOfAClientWithoutWebhook(t *testing.T) {
 	f, fn := newNotifyFixture(t, "")
 	fn.setFail(errors.New("boom"))
-	authReqID := f.start(t, "alice")
+	authReqID := f.startAndDeliver(t, "alice")
 	f.clients.clients[cibaClientID].Spec.Backchannel.Notification = nil
 	f.clock = f.clock.Add(time.Second)
 
@@ -362,7 +371,7 @@ func TestDeliveryLoopSkipsRequestsOfAClientWithoutWebhook(t *testing.T) {
 func TestTwoDeliveryLoopsSendOnce(t *testing.T) {
 	f, fn := newNotifyFixture(t, "")
 	fn.setFail(errors.New("boom"))
-	authReqID := f.start(t, "alice")
+	authReqID := f.startAndDeliver(t, "alice")
 	f.clock = f.clock.Add(time.Second)
 	fn.setFail(nil)
 
@@ -387,7 +396,7 @@ func TestTwoDeliveryLoopsSendOnce(t *testing.T) {
 func TestDeliveryLoopSendsAgainWhenTheClaimLapses(t *testing.T) {
 	f, fn := newNotifyFixture(t, "")
 	fn.setFail(errors.New("boom"))
-	f.start(t, "alice")
+	f.startAndDeliver(t, "alice")
 	fn.setFail(nil)
 	// A replica claimed the request, and died.
 	for _, s := range f.secrets.Items {
@@ -410,7 +419,7 @@ func TestDeliveryLoopSendsAgainWhenTheClaimLapses(t *testing.T) {
 func TestDeliveryLoopOnlyRunsWhileEnabled(t *testing.T) {
 	f, fn := newNotifyFixture(t, "")
 	fn.setFail(errors.New("boom"))
-	f.start(t, "alice")
+	f.startAndDeliver(t, "alice")
 	f.clock = f.clock.Add(time.Second)
 	fn.setFail(nil)
 	var enabled atomic.Bool
@@ -428,4 +437,154 @@ func TestDeliveryLoopOnlyRunsWhileEnabled(t *testing.T) {
 	assert.Eventually(t, func() bool { return len(fn.notifications()) == 2 }, 2*time.Second, 5*time.Millisecond)
 	cancel()
 	<-done
+}
+
+// authorizeWhileBlocked sends a request while the notifier is blocked, and reports whether the
+// response came back without waiting for the notifier. The notifier is released afterwards.
+func authorizeWhileBlocked(t *testing.T, f *cibaFixture, fn *fakeNotifier, hint string) bool {
+	t.Helper()
+	release := make(chan struct{})
+	fn.block = func() { <-release }
+	defer close(release)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.authorize(authForm(hint))
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(time.Second):
+		return false
+	}
+}
+
+func TestCreateRequestDoesNotWaitForTheNotifier(t *testing.T) {
+	// A known user must not be slower than an unknown hint, or the client could tell them apart.
+	for _, hint := range []string{"alice", "nobody"} {
+		t.Run(hint, func(t *testing.T) {
+			f, fn := newNotifyFixture(t, "")
+			assert.True(t, authorizeWhileBlocked(t, f, fn, hint), "the response waited for the notifier")
+		})
+	}
+}
+
+func TestCreateRequestLeavesTheNotificationToTheLoop(t *testing.T) {
+	f, fn := newNotifyFixture(t, "")
+
+	authReqID := f.start(t, "alice")
+
+	assert.Empty(t, fn.notifications(), "nothing is sent in the request path")
+	assert.Equal(t, &ciba.NotificationState{State: ciba.NotificationPending}, f.request(t, authReqID).Notification,
+		"pending, unclaimed and due at once")
+
+	f.handler.deliverDue(context.Background())
+	got := fn.notifications()
+	require.Len(t, got, 1)
+	assert.Equal(t, 1, got[0].Attempt)
+	assert.Equal(t, ciba.NotificationDelivered, f.request(t, authReqID).Notification.State)
+}
+
+func TestCreateRequestWakesTheDeliveryLoop(t *testing.T) {
+	f, fn := newNotifyFixture(t, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// The tick is far off: only the signal can get the request delivered in time.
+		f.handler.runDeliveries(ctx, time.Hour, func() bool { return true })
+	}()
+
+	f.start(t, "alice")
+
+	assert.Eventually(t, func() bool { return len(fn.notifications()) == 1 }, 2*time.Second, 5*time.Millisecond)
+	cancel()
+	<-done
+}
+
+func TestCreateRequestWakesTheLoopForUnknownHintToo(t *testing.T) {
+	f, _ := newNotifyFixture(t, "")
+	f.start(t, "nobody")
+	assert.Len(t, f.handler.wake, 1, "known and unknown hints are alike: the loop is woken for both")
+}
+
+func TestFailPolicyRefusesAnyHintWhenTheWebhookIsUnreachable(t *testing.T) {
+	var bodies []string
+	for _, hint := range []string{"alice", "nobody"} {
+		t.Run(hint, func(t *testing.T) {
+			f, fn := newNotifyFixture(t, v3.NotificationFailurePolicyFail)
+			fn.setFail(errors.New("the webhook answered with status 500"))
+
+			w := f.authorize(authForm(hint))
+
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+			assert.Len(t, fn.notifications(), 1, "the attempt is made for an unknown hint too")
+			assert.Empty(t, f.secrets.Items, "the request is deleted")
+			bodies = append(bodies, w.Body.String())
+		})
+	}
+	require.Len(t, bodies, 2)
+	assert.Equal(t, bodies[0], bodies[1], "the same answer")
+}
+
+func TestFailPolicyAcceptsAnyHintWhenTheWebhookIsReachable(t *testing.T) {
+	shapes := map[string]string{}
+	for _, hint := range []string{"alice", "nobody"} {
+		t.Run(hint, func(t *testing.T) {
+			f, fn := newNotifyFixture(t, v3.NotificationFailurePolicyFail)
+
+			w := f.authorize(authForm(hint))
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var resp map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			resp["auth_req_id"] = "x"
+			shape, _ := json.Marshal(resp)
+			shapes[hint] = string(shape)
+			require.Len(t, fn.notifications(), 1)
+			assert.Len(t, f.secrets.Items, 1)
+		})
+	}
+	assert.Equal(t, shapes["alice"], shapes["nobody"])
+}
+
+func TestFailPolicyUnknownHintIsNotifiedAsUnresolvedAndSkipped(t *testing.T) {
+	f, fn := newNotifyFixture(t, v3.NotificationFailurePolicyFail)
+
+	authReqID := f.start(t, "nobody")
+
+	got := fn.notifications()
+	require.Len(t, got, 1)
+	assert.True(t, got[0].Unresolved)
+	assert.Equal(t, NotificationSubject{}, got[0].Subject)
+	state := f.request(t, authReqID).Notification
+	assert.Equal(t, ciba.NotificationSkipped, state.State, "nobody can approve it, it is never delivered again")
+	assert.True(t, state.ClaimedUntil.IsZero())
+	assert.True(t, state.NextAttemptAt.IsZero())
+
+	f.clock = f.clock.Add(time.Minute)
+	f.handler.deliverDue(context.Background())
+	assert.Len(t, fn.notifications(), 1, "never retried")
+}
+
+func TestFailPolicyKnownUserIsNotifiedAsResolved(t *testing.T) {
+	f, fn := newNotifyFixture(t, v3.NotificationFailurePolicyFail)
+
+	authReqID := f.start(t, "alice")
+
+	got := fn.notifications()
+	require.Len(t, got, 1)
+	assert.False(t, got[0].Unresolved)
+	assert.Equal(t, "alice", got[0].Subject.Username)
+	assert.Equal(t, ciba.NotificationDelivered, f.request(t, authReqID).Notification.State)
+}
+
+func TestContinuePolicyNeverSendsAnUnresolvedNotification(t *testing.T) {
+	f, fn := newNotifyFixture(t, v3.NotificationFailurePolicyContinue)
+
+	f.start(t, "nobody")
+	f.handler.deliverDue(context.Background())
+
+	assert.Empty(t, fn.notifications())
 }

@@ -101,6 +101,9 @@ type cibaHandler struct {
 	username func(userID string) (string, error)
 	// serverURL returns the URL of the Rancher server, for the link in the notification.
 	serverURL func() string
+	// wake wakes the delivery loop, so that a request is notified without waiting for the next tick. It
+	// holds at most one signal: a signal sent while one is waiting changes nothing.
+	wake chan struct{}
 }
 
 func newCIBAHandler(store *ciba.Store, clients clientAuthenticator, resolver userResolver,
@@ -114,6 +117,15 @@ func newCIBAHandler(store *ciba.Store, clients clientAuthenticator, resolver use
 		verifyUser: verifyUser,
 		limiter:    rate.NewLimiter(rate.Limit(20), 40),
 		now:        time.Now,
+		wake:       make(chan struct{}, 1),
+	}
+}
+
+// wakeDelivery tells the delivery loop that a request is due. It never blocks.
+func (h *cibaHandler) wakeDelivery() {
+	select {
+	case h.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -261,7 +273,7 @@ func (h *cibaHandler) createRequest(r *http.Request, client *v3.OIDCClient) (*au
 	}
 	notify := h.notifiers != nil && notificationWebhook(client) != nil
 	if notify {
-		req.Notification = initialNotificationState(userID, now)
+		req.Notification = initialNotificationState(userID, now, failurePolicyIsFail(client))
 	}
 	if err := h.store.Create(req); err != nil {
 		logrus.Errorf("[OIDC provider] failed to store backchannel request: %v", err)
@@ -271,9 +283,16 @@ func (h *cibaHandler) createRequest(r *http.Request, client *v3.OIDCClient) (*au
 	// Which user, if any, is not logged: that is for the user's own request list.
 	logrus.Infof("[OIDC provider] backchannel request %s from client %s for scopes %v", id, client.Name, scopes)
 
-	if notify && req.Notification.State == ciba.NotificationPending {
-		if oidcErr := h.notifyFirst(r.Context(), client, req); oidcErr != nil {
-			return nil, oidcErr
+	if notify {
+		if failurePolicyIsFail(client) {
+			// The first attempt is made for every request of the client, whether or not the hint named a
+			// user, so that neither the time it takes nor its outcome tells.
+			if oidcErr := h.notifyFirst(r.Context(), client, req); oidcErr != nil {
+				return nil, oidcErr
+			}
+		} else {
+			// The delivery loop sends it, so that the response is the same for any hint.
+			h.wakeDelivery()
 		}
 	}
 
