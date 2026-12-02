@@ -348,3 +348,42 @@ func TestRequestExpired(t *testing.T) {
 	assert.True(t, r.Expired(now))
 	assert.True(t, r.Expired(now.Add(time.Second)))
 }
+
+func TestNotificationStateRoundTrips(t *testing.T) {
+	s, _ := newStore()
+	r, _ := newRequest(t, func(r *Request) {
+		r.Notification = &NotificationState{State: NotificationPending, Attempts: 2, LastError: "timed out",
+			NextAttemptAt: now.Add(time.Second), ClaimedUntil: now.Add(30 * time.Second)}
+	})
+	require.NoError(t, s.Create(r))
+
+	got, err := s.Get(r.ID)
+	require.NoError(t, err)
+	assert.Equal(t, r.Notification, got.Notification)
+}
+
+func TestRequestWithoutNotificationStateLoads(t *testing.T) {
+	s, _ := newStore()
+	r, _ := newRequest(t, nil)
+	require.NoError(t, s.Create(r))
+
+	got, err := s.Get(r.ID)
+	require.NoError(t, err)
+	assert.Nil(t, got.Notification)
+
+	data, err := json.Marshal(r)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "notification")
+}
+
+func TestListAllReturnsEveryRequest(t *testing.T) {
+	s, _ := newStore()
+	a, _ := newRequest(t, nil)
+	b, _ := newRequest(t, nil)
+	require.NoError(t, s.Create(a))
+	require.NoError(t, s.Create(b))
+
+	all, err := s.ListAll()
+	require.NoError(t, err)
+	assert.Len(t, all, 2)
+}

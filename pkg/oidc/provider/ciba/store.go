@@ -102,6 +102,38 @@ type Request struct {
 	// ApprovedAt is when the user approved, which is the time of the authentication of the ID token
 	// (auth_time). It is zero until the request is approved.
 	ApprovedAt time.Time `json:"approvedAt"`
+
+	// Notification is where the notification of the approver stands. It is nil if the client has no
+	// webhook, and for requests stored before there were notifications.
+	Notification *NotificationState `json:"notification,omitempty"`
+}
+
+// NotificationDelivery is where the notification of a request stands.
+type NotificationDelivery string
+
+const (
+	// NotificationPending requests are still to be notified, now or when the next attempt is due.
+	NotificationPending NotificationDelivery = "pending"
+	// NotificationDelivered requests were received by the webhook.
+	NotificationDelivered NotificationDelivery = "delivered"
+	// NotificationFailed requests ran out of attempts, or of time.
+	NotificationFailed NotificationDelivery = "failed"
+	// NotificationSkipped requests are not notified: they were decided, expired or ask no known user.
+	NotificationSkipped NotificationDelivery = "skipped"
+)
+
+// NotificationState records the delivery of the notification of a request.
+type NotificationState struct {
+	State NotificationDelivery `json:"state"`
+	// Attempts is how many deliveries were tried.
+	Attempts int `json:"attempts,omitempty"`
+	// LastError is a short, safe description of the last failure: no URL, key or response.
+	LastError string `json:"lastError,omitempty"`
+	// NextAttemptAt is when the next attempt is due. Zero means now.
+	NextAttemptAt time.Time `json:"nextAttemptAt,omitzero"`
+	// ClaimedUntil is when the claim of whoever is delivering ends. A request is claimed while it is
+	// sent, so that replicas don't all send it.
+	ClaimedUntil time.Time `json:"claimedUntil,omitzero"`
 }
 
 // Expired reports whether the request can't be approved or collected anymore.
@@ -301,6 +333,11 @@ func (s *Store) list(set labels.Set) ([]*Request, error) {
 		requests = append(requests, r)
 	}
 	return requests, nil
+}
+
+// ListAll returns all the requests, from the cache.
+func (s *Store) ListAll() ([]*Request, error) {
+	return s.list(labels.Set{Label: "true"})
 }
 
 // PendingForUser returns the requests the user can still approve.
