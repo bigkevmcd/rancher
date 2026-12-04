@@ -875,6 +875,59 @@ func TestGetUserInfoFromAuthCode(t *testing.T) {
 				FullGroupPath: []string{"/standardgroup"},
 			},
 		},
+		"ACR is validated from the ID token when absent from the access token": {
+			config: func(port string) *apiv3.OIDCConfig {
+				return newOIDCConfig(port, func(c *apiv3.OIDCConfig) {
+					c.AcrValue = "strongAuth7000Service"
+				})
+			},
+			oidcProviderResponses: func(port string) oidcResponses {
+				res := newOIDCResponses(privateKey, port)
+				sign := func(claims jwt.MapClaims) string {
+					claims["aud"] = "test"
+					claims["exp"] = time.Now().Add(5 * time.Minute).Unix()
+					claims["iss"] = "http://localhost:" + port
+					tokenJWT := jwt.New(jwt.SigningMethodRS256)
+					tokenJWT.Claims = claims
+					tokenStr, err := tokenJWT.SignedString(privateKey)
+					assert.NoError(t, err)
+					return tokenStr
+				}
+				// As issued by ForgeRock: acr is only in the ID token, the
+				// access token carries auth_level instead.
+				idTokenStr := sign(jwt.MapClaims{"acr": "strongAuth7000Service"})
+				accessTokenStr := sign(jwt.MapClaims{"auth_level": 7000})
+				res.token = &Token{
+					Token: oauth2.Token{
+						AccessToken:  accessTokenStr,
+						Expiry:       time.Now().Add(5 * time.Minute),
+						RefreshToken: accessTokenStr,
+					},
+					IDToken: idTokenStr,
+				}
+				return res
+			},
+			tokenManagerMock: func(token *Token) tokenManager {
+				mock := mocks.NewMocktokenManager(ctrl)
+				mock.EXPECT().UpdateSecret(userId, testConfigName, EqToken(token.AccessToken))
+
+				return mock
+			},
+			expectedUserInfoSubject: "a8d0d2c4-6543-4546-8f1a-73e1d7dffcbd",
+			expectedUserInfoClaimInfo: ClaimInfo{
+				Subject:       "a8d0d2c4-6543-4546-8f1a-73e1d7dffcbd",
+				Groups:        []string{"admingroup"},
+				FullGroupPath: []string{"/admingroup"},
+				Roles:         []string{"adminrole"},
+			},
+			expectedClaimInfo: &ClaimInfo{
+				Subject:       "a8d0d2c4-6543-4546-8f1a-73e1d7dffcbd",
+				Groups:        []string{"admingroup"},
+				FullGroupPath: []string{"/admingroup"},
+				ACR:           "strongAuth7000Service",
+				Roles:         []string{"adminrole"},
+			},
+		},
 	}
 
 	for name, test := range tests {
