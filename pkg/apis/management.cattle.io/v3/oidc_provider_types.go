@@ -128,17 +128,36 @@ type OIDCClientBackchannelNotification struct {
 }
 
 // OIDCClientNotificationWebhook is a service which receives a JSON POST for each new request.
+// +kubebuilder:validation:XValidation:rule="self.format == 'Keycloak' || has(self.secretName)",message="secretName is required unless the format is Keycloak"
 type OIDCClientNotificationWebhook struct {
 	// URL is where the notification is sent. It must be https. Rancher refuses to connect to loopback,
 	// link-local and unspecified addresses, and doesn't follow redirects.
 	// +kubebuilder:validation:Pattern=`^https://.+`
 	URL string `json:"url"`
+	// Format is what is sent. With Rancher, the default, it is Rancher's own notification, signed with
+	// the key of SecretName. It is only a notification: the user approves in Rancher. With Keycloak, it
+	// is what Keycloak sends to its HTTP Authentication Channel: a bearer token, which the receiver
+	// sends back to Rancher to approve or deny, and a flat body. Anyone who holds that token can decide
+	// the request, so the receiver must be trusted with it. The user can still approve in Rancher: the
+	// first decision is the one which counts.
+	// +kubebuilder:validation:Enum=Rancher;Keycloak
+	// +kubebuilder:default=Rancher
+	// +optional
+	Format string `json:"format,omitempty"`
 	// SecretName is the name of a Secret in the cattle-oidc-client-secrets namespace which holds the key
 	// the notifications are signed with (HMAC-SHA256), in the key "hmac-key". The Secret must have the
-	// label cattle.io/oidc-notification set to "true".
-	// +kubebuilder:validation:MinLength=1
-	SecretName string `json:"secretName"`
+	// label cattle.io/oidc-notification set to "true". It is not used, and not required, with the
+	// Keycloak format.
+	// +optional
+	SecretName string `json:"secretName,omitempty"`
 }
+
+const (
+	// NotificationFormatRancher is Rancher's own signed notification.
+	NotificationFormatRancher = "Rancher"
+	// NotificationFormatKeycloak is the request of Keycloak's HTTP Authentication Channel.
+	NotificationFormatKeycloak = "Keycloak"
+)
 
 const (
 	// NotificationFailurePolicyContinue keeps a request whose first notification failed.

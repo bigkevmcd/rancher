@@ -79,12 +79,25 @@ spec:
                         description: Webhook is the service which Rancher sends each
                           new request to.
                         properties:
+                          format:
+                            default: Rancher
+                            description: |-
+                              Format is what is sent. With Rancher, the default, it is Rancher's own notification, signed with
+                              the key of SecretName. It is only a notification: the user approves in Rancher. With Keycloak, it
+                              is what Keycloak sends to its HTTP Authentication Channel: a bearer token, which the receiver
+                              sends back to Rancher to approve or deny, and a flat body. Anyone who holds that token can decide
+                              the request, so the receiver must be trusted with it. The user can still approve in Rancher: the
+                              first decision is the one which counts.
+                            enum:
+                            - Rancher
+                            - Keycloak
+                            type: string
                           secretName:
                             description: |-
                               SecretName is the name of a Secret in the cattle-oidc-client-secrets namespace which holds the key
                               the notifications are signed with (HMAC-SHA256), in the key "hmac-key". The Secret must have the
-                              label cattle.io/oidc-notification set to "true".
-                            minLength: 1
+                              label cattle.io/oidc-notification set to "true". It is not used, and not required, with the
+                              Keycloak format.
                             type: string
                           url:
                             description: |-
@@ -93,9 +106,11 @@ spec:
                             pattern: ^https://.+
                             type: string
                         required:
-                        - secretName
                         - url
                         type: object
+                        x-kubernetes-validations:
+                        - message: secretName is required unless the format is Keycloak
+                          rule: self.format == 'Keycloak' || has(self.secretName)
                     required:
                     - webhook
                     type: object
