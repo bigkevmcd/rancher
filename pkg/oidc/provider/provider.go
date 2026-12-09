@@ -90,7 +90,20 @@ func NewProvider(ctx context.Context, extTokenStore *exttokenstore.SystemStore, 
 	cibaHandler := newCIBAHandler(cibaStore, tokenHandler, newUserResolver(userLister), oidcClientCache, extTokenStore,
 		// Approving takes a login token, which is what the authorize endpoint accepts too.
 		authHandler.getAndVerifyRancherTokenFromRequest)
-	cibaHandler.notifiers = webhookNotifierFor(secretCache, newWebhookHTTPClient(refuseBlockedConnection, nil), time.Now)
+	approvals := approvalTokens{
+		keys:   jwks,
+		issuer: func() string { return keycloakIssuer(settings.ServerURL.Get()) },
+		now:    time.Now,
+	}
+	cibaHandler.approvals = &approvals
+	cibaHandler.notifiers = notifierFactoryFor(secretCache, newWebhookHTTPClient(refuseBlockedConnection, nil), time.Now, approvals)
+	cibaHandler.contact = func(userID string) (string, error) {
+		attributes, err := userAttributeLister.Get(userID)
+		if err != nil {
+			return "", err
+		}
+		return contactHint(attributes.ExtraByProvider), nil
+	}
 	cibaHandler.username = func(userID string) (string, error) {
 		user, err := userLister.Get(userID)
 		if err != nil {
@@ -171,6 +184,10 @@ func (p *Provider) RegisterOIDCProviderHandles(mux *http.ServeMux) {
 		mux.HandleFunc("POST /oidc/bc-authorize", p.middleware(whenCIBAEnabled(p.cibaHandler.authorizeEndpoint)))
 		mux.HandleFunc("GET /oidc/ciba/requests", p.middleware(whenCIBAEnabled(p.cibaHandler.listEndpoint)))
 		mux.HandleFunc("POST /oidc/ciba/requests/{id}", p.middleware(whenCIBAEnabled(p.cibaHandler.decideEndpoint)))
+		// What a service written for Keycloak's HTTP Authentication Channel finds under the URL it is
+		// given as that of its realm: the keys to verify the approval tokens with, and the callback.
+		mux.HandleFunc("GET "+keycloakChannelPath+keycloakCertsPath, p.middleware(whenCIBAEnabled(p.jwksHandler.jwksEndpoint)))
+		mux.HandleFunc("POST "+keycloakChannelPath+keycloakCallbackPath, p.middleware(whenCIBAEnabled(p.cibaHandler.callbackEndpoint)))
 	}
 }
 

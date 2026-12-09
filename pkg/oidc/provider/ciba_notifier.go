@@ -47,27 +47,45 @@ type webhookNotifier struct {
 // Notify posts the notification. Any 2xx status is delivered. The receiver is told the ID of the
 // notification twice, as the idempotency key, as delivery is at least once.
 func (w *webhookNotifier) Notify(ctx context.Context, n Notification) error {
-	if u, err := url.Parse(w.url); err != nil || u.Scheme != "https" || u.Host == "" {
-		return errors.New("the webhook URL is not an https URL")
-	}
 	body, err := json.Marshal(n)
 	if err != nil {
 		return errors.New("the notification can't be encoded")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url, bytes.NewReader(body))
+	timestamp := w.now().Unix()
+	return postWebhook(ctx, w.client, w.url, body, map[string]string{
+		"X-Rancher-Notification-Id": n.ID,
+		"Idempotency-Key":           n.ID,
+		"X-Rancher-Timestamp":       strconv.FormatInt(timestamp, 10),
+		"X-Rancher-Signature":       signPayload(w.key, timestamp, body),
+	})
+}
+
+// checkWebhookURL returns an error unless the URL is an https URL.
+func checkWebhookURL(webhookURL string) error {
+	if u, err := url.Parse(webhookURL); err != nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("the webhook URL is not an https URL")
+	}
+	return nil
+}
+
+// postWebhook posts a JSON body with the headers to an https URL, and returns nil only if the status is
+// 2xx. The error holds neither the URL, nor the headers, nor what the receiver said.
+func postWebhook(ctx context.Context, client *http.Client, webhookURL string, body []byte, headers map[string]string) error {
+	if err := checkWebhookURL(webhookURL); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(body))
 	if err != nil {
 		// The error of the request holds the URL, which may hold a secret in its query.
 		return errors.New("the webhook request can't be made")
 	}
-	timestamp := w.now().Unix()
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", webhookUserAgent)
-	req.Header.Set("X-Rancher-Notification-Id", n.ID)
-	req.Header.Set("Idempotency-Key", n.ID)
-	req.Header.Set("X-Rancher-Timestamp", strconv.FormatInt(timestamp, 10))
-	req.Header.Set("X-Rancher-Signature", signPayload(w.key, timestamp, body))
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 
-	resp, err := w.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return describeTransportError(err)
 	}

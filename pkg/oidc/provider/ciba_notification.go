@@ -94,6 +94,10 @@ type Notification struct {
 type NotificationSubject struct {
 	ID       string `json:"id"`
 	Username string `json:"username"`
+	// Contact is the email address of the user, if Rancher knows one. It isn't part of Rancher's own
+	// notification, which doesn't tell the receiver more than it did, and is only used by the Keycloak
+	// format.
+	Contact string `json:"-"`
 }
 
 // newNotification describes a request to the user asked to approve it. It copies fields one by one,

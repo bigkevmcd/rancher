@@ -127,6 +127,12 @@ func (h *cibaHandler) deliver(ctx context.Context, client *v3.OIDCClient, req *c
 		}
 	}
 	notification := newNotification(req, client, username, h.now())
+	if h.contact != nil && req.UserID != "" {
+		// Only a convenience, so that a receiver can find the user by email: no contact is no failure.
+		if contact, err := h.contact(req.UserID); err == nil {
+			notification.Subject.Contact = contact
+		}
+	}
 	if h.serverURL != nil {
 		notification.ApprovalURL = approvalURL(h.serverURL(), req.ID)
 	}

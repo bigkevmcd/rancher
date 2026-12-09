@@ -99,8 +99,14 @@ type cibaHandler struct {
 	notifiers notifierFactory
 	// username returns the username of a user, for the notification.
 	username func(userID string) (string, error)
+	// contact returns the email address of a user, for the notifications of the Keycloak format. It is
+	// optional, and so is its answer.
+	contact func(userID string) (string, error)
 	// serverURL returns the URL of the Rancher server, for the link in the notification.
 	serverURL func() string
+	// approvals verifies the tokens of the Keycloak format, with which a receiver decides a request. Without
+	// it, the callback of that format isn't served.
+	approvals *approvalTokens
 	// wake wakes the delivery loop, so that a request is notified without waiting for the next tick. It
 	// holds at most one signal: a signal sent while one is waiting changes nothing.
 	wake chan struct{}
